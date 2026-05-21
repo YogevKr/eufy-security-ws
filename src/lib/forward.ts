@@ -634,9 +634,9 @@ export class EventForwarder {
     this.clients.driver.on(
       "station image download",
       (station: Station, file: string, image: any) => {
-        // Find pending notifications for this station/device
-        const serial = station.getSerial();
-        this.sendPendingNotifications(serial, image);
+        this.logger.info(
+          `Snapshot image downloaded for station ${station.getSerial()}: file=${file} mime=${image?.type?.mime ?? "unknown"} bytes=${image?.data?.length ?? 0}`,
+        );
         this.forwardEvent(
           {
             source: "station",
@@ -668,22 +668,6 @@ export class EventForwarder {
     }
     if (pending.length === 0) {
       this.pendingNotifications.delete(stationSerial);
-    }
-  }
-
-  private sendPendingNotifications(
-    stationSerial: string,
-    image?: Picture,
-  ): void {
-    const pending = [...(this.pendingNotifications.get(stationSerial) ?? [])];
-    for (const notification of pending) {
-      this.sendNotificationEmail(
-        notification.eventType,
-        notification.device,
-        notification.extra,
-        image,
-      );
-      this.removePendingNotification(stationSerial, notification);
     }
   }
 
@@ -1267,11 +1251,27 @@ export class EventForwarder {
     this.logger.info(
       `Queued ${eventType} email notification for ${device.getName()} (${device.getSerial()})`,
     );
-    if (typeof station.downloadImage === "function") {
-      station.downloadImage(Date.now().toString());
+    const pictureUrl = device.getPropertyValue(PropertyName.DevicePictureUrl);
+    if (
+      typeof pictureUrl === "string" &&
+      pictureUrl.length > 0 &&
+      !/^https?:\/\//i.test(pictureUrl) &&
+      typeof station.downloadImage === "function"
+    ) {
+      try {
+        station.downloadImage(pictureUrl);
+        this.logger.info(
+          `Requested station snapshot for ${eventType} on ${device.getName()} (${device.getSerial()}) using current device picture path`,
+        );
+      } catch (error) {
+        this.logger.error(
+          `Unable to request station snapshot for ${eventType} on ${device.getName()} (${device.getSerial()})`,
+          error,
+        );
+      }
     } else {
-      this.logger.error(
-        `Unable to download snapshot for ${eventType}; station ${serial} does not support downloadImage`,
+      this.logger.info(
+        `Waiting for snapshot image update for ${eventType} on ${device.getName()} (${device.getSerial()})`,
       );
     }
   }
@@ -1729,7 +1729,7 @@ export class EventForwarder {
     eventType: string,
     device: Device,
     extra?: any,
-    image?: any,
+    image?: Picture,
   ) {
     const mailOptions: any = {
       from: this.options.senderEmail,
@@ -1737,14 +1737,9 @@ export class EventForwarder {
       subject: `[Eufy] ${eventType} on device ${device.getName()}`,
       text: `Event: ${eventType}\nDevice: ${device.getName()} (${device.getSerial()})\n${extra ? JSON.stringify(extra) : ""}`,
     };
-    if (image && image.data) {
-      mailOptions.attachments = [
-        {
-          filename: "snapshot.jpg",
-          content: Buffer.from(image.data, "base64"),
-          contentType: "image/jpeg",
-        },
-      ];
+    const attachment = this.buildSnapshotAttachment(eventType, device, image);
+    if (attachment) {
+      mailOptions.attachments = [attachment];
     }
     const transporter = nodemailer.createTransport({
       host: this.options.smtpHost,
@@ -1762,5 +1757,42 @@ export class EventForwarder {
         this.logger.info(`Email sent successfully: ${info.response}`);
       }
     });
+  }
+
+  private buildSnapshotAttachment(
+    eventType: string,
+    device: Device,
+    image?: Picture,
+  ): any | undefined {
+    if (!image?.data?.length) {
+      return undefined;
+    }
+
+    const content = Buffer.isBuffer(image.data)
+      ? image.data
+      : Buffer.from(image.data as any, "base64");
+    const mime = image.type?.mime || "application/octet-stream";
+    const ext =
+      image.type?.ext && image.type.ext !== "unknown"
+        ? image.type.ext
+        : mime.startsWith("image/")
+          ? mime.split("/")[1]
+          : "bin";
+
+    if (!mime.startsWith("image/")) {
+      this.logger.error(
+        `Ignoring unsupported snapshot for ${eventType} on ${device.getName()} (${device.getSerial()}): mime=${mime} bytes=${content.length}`,
+      );
+      return undefined;
+    }
+
+    this.logger.info(
+      `Attaching snapshot for ${eventType} on ${device.getName()} (${device.getSerial()}): mime=${mime} ext=${ext} bytes=${content.length}`,
+    );
+    return {
+      filename: `snapshot.${ext}`,
+      content,
+      contentType: mime,
+    };
   }
 }
