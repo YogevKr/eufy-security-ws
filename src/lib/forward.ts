@@ -44,6 +44,9 @@ interface PendingNotification {
   device: Device;
   extra?: any;
   timeout?: NodeJS.Timeout;
+  queuedAt: number;
+  snapshotPath?: string;
+  snapshotTimeMs?: number;
 }
 
 export interface EmailNotificationOptions {
@@ -58,6 +61,15 @@ export interface EmailNotificationOptions {
 export class EventForwarder {
   private pendingNotifications: Map<string, PendingNotification[]> = new Map();
   private options: EmailNotificationOptions;
+  // Station snapshot paths embed the event time in the station's local zone
+  // (e.g. /zx/emmcdata/Camera02/202606/20260612032148/snapshort.jpg).
+  private snapshotTimeZone: string =
+    process.env.EUFY_SNAPSHOT_TIMEZONE || "Asia/Jerusalem";
+  private snapshotMaxAgeMs: number =
+    Number(process.env.EUFY_SNAPSHOT_MAX_AGE_SECONDS || 300) * 1000;
+  private cloudRefreshCooldownMs: number =
+    Number(process.env.EUFY_CLOUD_REFRESH_COOLDOWN_SECONDS || 600) * 1000;
+  private lastCloudRefreshAt = 0;
 
   /**
    * @param clients
@@ -70,6 +82,87 @@ export class EventForwarder {
     options: EmailNotificationOptions,
   ) {
     this.options = options;
+  }
+
+  private tzOffsetMs(epochMs: number, timeZone: string): number {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(new Date(epochMs));
+    const get = (type: string): number =>
+      Number(parts.find((part) => part.type === type)?.value);
+    const asUtc = Date.UTC(
+      get("year"),
+      get("month") - 1,
+      get("day"),
+      get("hour"),
+      get("minute"),
+      get("second"),
+    );
+    return asUtc - epochMs;
+  }
+
+  /**
+   * Extract the event timestamp embedded in a station snapshot path
+   * (a 14-digit YYYYMMDDhhmmss run, in the station's local time zone).
+   */
+  private parseSnapshotTimeMs(path: string): number | undefined {
+    const matches = path.match(/\d{14}/g);
+    if (!matches?.length) {
+      return undefined;
+    }
+    const stamp = matches[matches.length - 1];
+    const year = Number(stamp.slice(0, 4));
+    const month = Number(stamp.slice(4, 6));
+    const day = Number(stamp.slice(6, 8));
+    const hour = Number(stamp.slice(8, 10));
+    const minute = Number(stamp.slice(10, 12));
+    const second = Number(stamp.slice(12, 14));
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23) {
+      return undefined;
+    }
+    try {
+      const naive = Date.UTC(year, month - 1, day, hour, minute, second);
+      let epoch = naive - this.tzOffsetMs(naive, this.snapshotTimeZone);
+      epoch = naive - this.tzOffsetMs(epoch, this.snapshotTimeZone);
+      return epoch;
+    } catch (error) {
+      this.logger.error(
+        `Unable to parse snapshot timestamp from path ${path}`,
+        error,
+      );
+      return undefined;
+    }
+  }
+
+  /**
+   * The device picture pointer can freeze when cloud push delivery stalls
+   * (expired pushthumb URLs stop property updates); a cloud data refresh
+   * re-reads device state from the HTTP API and un-sticks it.
+   */
+  private requestCloudRefresh(reason: string): void {
+    const now = Date.now();
+    if (now - this.lastCloudRefreshAt < this.cloudRefreshCooldownMs) {
+      return;
+    }
+    this.lastCloudRefreshAt = now;
+    const driver = this.clients.driver as any;
+    if (typeof driver.refreshCloudData !== "function") {
+      this.logger.warn(
+        `Cloud refresh requested (${reason}) but driver.refreshCloudData is unavailable`,
+      );
+      return;
+    }
+    this.logger.warn(`Requesting cloud data refresh: ${reason}`);
+    Promise.resolve(driver.refreshCloudData()).catch((error: any) => {
+      this.logger.error("Cloud data refresh failed", error);
+    });
   }
 
   public start(): void {
@@ -688,6 +781,7 @@ export class EventForwarder {
         notification.device,
         notification.extra,
         image,
+        notification,
       );
       this.removePendingNotification(stationSerial, notification);
     }
@@ -1236,14 +1330,19 @@ export class EventForwarder {
     if (!this.pendingNotifications.has(serial)) {
       this.pendingNotifications.set(serial, []);
     }
-    const notification: PendingNotification = { eventType, device, extra };
+    const notification: PendingNotification = {
+      eventType,
+      device,
+      extra,
+      queuedAt: Date.now(),
+    };
     notification.timeout = setTimeout(() => {
       const pending = this.pendingNotifications.get(serial);
       if (pending?.includes(notification)) {
         this.logger.error(
           `Snapshot not available for ${eventType} on ${device.getName()} (${device.getSerial()}); sending email without attachment`,
         );
-        this.sendNotificationEmail(eventType, device, extra);
+        this.sendNotificationEmail(eventType, device, extra, undefined, notification);
         this.removePendingNotification(serial, notification);
       }
     }, 60_000);
@@ -1258,8 +1357,29 @@ export class EventForwarder {
       !/^https?:\/\//i.test(pictureUrl) &&
       typeof station.downloadImage === "function"
     ) {
+      const snapshotTimeMs = this.parseSnapshotTimeMs(pictureUrl);
+      const snapshotAgeMs =
+        snapshotTimeMs !== undefined
+          ? notification.queuedAt - snapshotTimeMs
+          : undefined;
+      if (snapshotAgeMs !== undefined && snapshotAgeMs > this.snapshotMaxAgeMs) {
+        // A frozen picture pointer would re-attach an image from a past event;
+        // wait for a fresh property update instead (the 60s timeout sends
+        // without attachment if none arrives) and try to un-stick the pointer.
+        this.logger.warn(
+          `Stale snapshot path for ${eventType} on ${device.getName()} (${device.getSerial()}): ` +
+            `${pictureUrl} is ${Math.round(snapshotAgeMs / 1000)}s older than the event; ` +
+            `not attaching it`,
+        );
+        this.requestCloudRefresh(
+          `stale device picture path for ${device.getSerial()}`,
+        );
+        return;
+      }
       try {
         station.downloadImage(pictureUrl);
+        notification.snapshotPath = pictureUrl;
+        notification.snapshotTimeMs = snapshotTimeMs;
         this.logger.info(
           `Requested station snapshot for ${eventType} on ${device.getName()} (${device.getSerial()}) using current device picture path`,
         );
@@ -1730,7 +1850,12 @@ export class EventForwarder {
     device: Device,
     extra?: any,
     image?: Picture,
+    notification?: PendingNotification,
   ) {
+    const eventTimeMs = notification?.queuedAt ?? Date.now();
+    const headers: Record<string, string> = {
+      "X-Eufy-Event-Time": new Date(eventTimeMs).toISOString(),
+    };
     const mailOptions: any = {
       from: this.options.senderEmail,
       to: this.options.recipientEmail,
@@ -1740,7 +1865,13 @@ export class EventForwarder {
     const attachment = this.buildSnapshotAttachment(eventType, device, image);
     if (attachment) {
       mailOptions.attachments = [attachment];
+      if (notification?.snapshotTimeMs !== undefined) {
+        headers["X-Eufy-Snapshot-Time"] = new Date(
+          notification.snapshotTimeMs,
+        ).toISOString();
+      }
     }
+    mailOptions.headers = headers;
     const transporter = nodemailer.createTransport({
       host: this.options.smtpHost,
       port: this.options.smtpPort,
