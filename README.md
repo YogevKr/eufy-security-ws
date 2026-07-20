@@ -29,3 +29,15 @@ If you appreciate my work and progress and want to support me, you can do it her
 ## Get started
 
 To try it out or for more information, such as API documentation, Docker image, etc., please see [here](https://bropat.github.io/eufy-security-ws/).
+
+## Email delivery reliability
+
+Camera notification emails carry an `X-Eufy-Notification-ID` header, and queue,
+success, and terminal failure logs include the same `notification_id`. Delivery
+uses bounded retries configured with these optional environment variables:
+
+- `SMTP_CONNECTION_TIMEOUT_MS` (default `10000`)
+- `SMTP_GREETING_TIMEOUT_MS` (default `10000`)
+- `SMTP_SOCKET_TIMEOUT_MS` (default `30000`)
+- `SMTP_MAX_ATTEMPTS` (default `3`)
+- `SMTP_RETRY_DELAY_MS` (default `5000`)

@@ -15,7 +15,8 @@
   "scripts": {
     "lint": "eslint src",
     "lint:fix": "eslint --fix src && prettier -w .",
-    "test": "prettier --check src && tsc --noEmit && npm run lint",
+    "test": "prettier --check src test && npm run test:unit && tsc --noEmit && npm run lint",
+    "test:unit": "tsx --test test/**/*.test.ts",
     "build": "tsc -p .",
     "prepublishOnly": "rm -rf dist tsconfig.tsbuildinfo && npm run build",
     "build:ts": "tsc -p .",

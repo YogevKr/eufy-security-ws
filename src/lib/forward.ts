@@ -22,6 +22,7 @@ import {
   DatabaseCountByDate,
 } from "eufy-security-client";
 import { Readable } from "stream";
+import { randomUUID } from "node:crypto";
 import { ILogObj, Logger } from "tslog";
 import nodemailer from "nodemailer";
 
@@ -38,8 +39,10 @@ import { maxSchemaVersion as internalSchemaVersion } from "./const.js";
 import { DeviceMessageHandler } from "./device/message_handler.js";
 import { DriverMessageHandler } from "./driver/message_handler.js";
 import { convertCamelCaseToSnakeCase } from "./utils.js";
+import { deliverEmailWithRetry, EmailDeliveryError } from "./email_delivery.js";
 
 interface PendingNotification {
+  id: string;
   eventType: string;
   device: Device;
   extra?: any;
@@ -56,11 +59,44 @@ export interface EmailNotificationOptions {
   smtpPort: number;
   smtpPassword: string;
   smtpUser?: string; // Optional: for SMTP auth if different from senderEmail
+  smtpConnectionTimeoutMs?: number;
+  smtpGreetingTimeoutMs?: number;
+  smtpSocketTimeoutMs?: number;
+  smtpMaxAttempts?: number;
+  smtpRetryDelayMs?: number;
 }
+
+type NormalizedEmailNotificationOptions = EmailNotificationOptions &
+  Required<
+    Pick<
+      EmailNotificationOptions,
+      | "smtpConnectionTimeoutMs"
+      | "smtpGreetingTimeoutMs"
+      | "smtpSocketTimeoutMs"
+      | "smtpMaxAttempts"
+      | "smtpRetryDelayMs"
+    >
+  >;
+
+const positiveInteger = (
+  value: number | undefined,
+  fallback: number,
+): number =>
+  value !== undefined && Number.isInteger(value) && value > 0
+    ? value
+    : fallback;
+
+const nonNegativeInteger = (
+  value: number | undefined,
+  fallback: number,
+): number =>
+  value !== undefined && Number.isInteger(value) && value >= 0
+    ? value
+    : fallback;
 
 export class EventForwarder {
   private pendingNotifications: Map<string, PendingNotification[]> = new Map();
-  private options: EmailNotificationOptions;
+  private options: NormalizedEmailNotificationOptions;
   // Station snapshot paths embed the event time in the station's local zone
   // (e.g. /zx/emmcdata/Camera02/202606/20260612032148/snapshort.jpg).
   private snapshotTimeZone: string =
@@ -81,7 +117,20 @@ export class EventForwarder {
     private logger: Logger<ILogObj>,
     options: EmailNotificationOptions,
   ) {
-    this.options = options;
+    this.options = {
+      ...options,
+      smtpConnectionTimeoutMs: positiveInteger(
+        options.smtpConnectionTimeoutMs,
+        10_000,
+      ),
+      smtpGreetingTimeoutMs: positiveInteger(
+        options.smtpGreetingTimeoutMs,
+        10_000,
+      ),
+      smtpSocketTimeoutMs: positiveInteger(options.smtpSocketTimeoutMs, 30_000),
+      smtpMaxAttempts: positiveInteger(options.smtpMaxAttempts, 3),
+      smtpRetryDelayMs: nonNegativeInteger(options.smtpRetryDelayMs, 5_000),
+    };
   }
 
   private tzOffsetMs(epochMs: number, timeZone: string): number {
@@ -777,6 +826,7 @@ export class EventForwarder {
       );
     for (const notification of pending ?? []) {
       this.sendNotificationEmail(
+        notification.id,
         notification.eventType,
         notification.device,
         notification.extra,
@@ -1331,6 +1381,7 @@ export class EventForwarder {
       this.pendingNotifications.set(serial, []);
     }
     const notification: PendingNotification = {
+      id: randomUUID(),
       eventType,
       device,
       extra,
@@ -1342,13 +1393,20 @@ export class EventForwarder {
         this.logger.error(
           `Snapshot not available for ${eventType} on ${device.getName()} (${device.getSerial()}); sending email without attachment`,
         );
-        this.sendNotificationEmail(eventType, device, extra, undefined, notification);
+        void this.sendNotificationEmail(
+          notification.id,
+          eventType,
+          device,
+          extra,
+          undefined,
+          notification,
+        );
         this.removePendingNotification(serial, notification);
       }
     }, 60_000);
     this.pendingNotifications.get(serial)!.push(notification);
     this.logger.info(
-      `Queued ${eventType} email notification for ${device.getName()} (${device.getSerial()})`,
+      `Queued ${eventType} email notification notification_id=${notification.id} for ${device.getName()} (${device.getSerial()})`,
     );
     const pictureUrl = device.getPropertyValue(PropertyName.DevicePictureUrl);
     if (
@@ -1362,7 +1420,10 @@ export class EventForwarder {
         snapshotTimeMs !== undefined
           ? notification.queuedAt - snapshotTimeMs
           : undefined;
-      if (snapshotAgeMs !== undefined && snapshotAgeMs > this.snapshotMaxAgeMs) {
+      if (
+        snapshotAgeMs !== undefined &&
+        snapshotAgeMs > this.snapshotMaxAgeMs
+      ) {
         // A frozen picture pointer would re-attach an image from a past event;
         // wait for a fresh property update instead (the 60s timeout sends
         // without attachment if none arrives) and try to un-stick the pointer.
@@ -1845,22 +1906,25 @@ export class EventForwarder {
     });
   }
 
-  private sendNotificationEmail(
+  private async sendNotificationEmail(
+    notificationId: string,
     eventType: string,
     device: Device,
     extra?: any,
     image?: Picture,
     notification?: PendingNotification,
-  ) {
+  ): Promise<void> {
     const eventTimeMs = notification?.queuedAt ?? Date.now();
     const headers: Record<string, string> = {
       "X-Eufy-Event-Time": new Date(eventTimeMs).toISOString(),
+      "X-Eufy-Notification-ID": notificationId,
     };
     const mailOptions: any = {
       from: this.options.senderEmail,
       to: this.options.recipientEmail,
       subject: `[Eufy] ${eventType} on device ${device.getName()}`,
       text: `Event: ${eventType}\nDevice: ${device.getName()} (${device.getSerial()})\n${extra ? JSON.stringify(extra) : ""}`,
+      headers,
     };
     const attachment = this.buildSnapshotAttachment(eventType, device, image);
     if (attachment) {
@@ -1871,23 +1935,46 @@ export class EventForwarder {
         ).toISOString();
       }
     }
-    mailOptions.headers = headers;
-    const transporter = nodemailer.createTransport({
-      host: this.options.smtpHost,
-      port: this.options.smtpPort,
-      secure: this.options.smtpPort === 465, // true for 465, false for other ports
-      auth: {
-        user: this.options.smtpUser || this.options.senderEmail,
-        pass: this.options.smtpPassword,
-      },
-    });
-    transporter.sendMail(mailOptions, (error: any, info: any) => {
-      if (error) {
-        this.logger.error("Error sending email:", error);
-      } else {
-        this.logger.info(`Email sent successfully: ${info.response}`);
-      }
-    });
+    try {
+      const result = await deliverEmailWithRetry(
+        () =>
+          nodemailer.createTransport({
+            host: this.options.smtpHost,
+            port: this.options.smtpPort,
+            secure: this.options.smtpPort === 465, // true for 465, false for other ports
+            auth: {
+              user: this.options.smtpUser || this.options.senderEmail,
+              pass: this.options.smtpPassword,
+            },
+            connectionTimeout: this.options.smtpConnectionTimeoutMs,
+            greetingTimeout: this.options.smtpGreetingTimeoutMs,
+            socketTimeout: this.options.smtpSocketTimeoutMs,
+          }),
+        mailOptions,
+        {
+          maxAttempts: this.options.smtpMaxAttempts,
+          retryDelayMs: this.options.smtpRetryDelayMs,
+        },
+        (error, attempt) => {
+          this.logger.warn(
+            `Email delivery attempt failed notification_id=${notificationId} attempt=${attempt}/${this.options.smtpMaxAttempts}`,
+            error,
+          );
+        },
+      );
+      this.logger.info(
+        `Email sent successfully notification_id=${notificationId} attempt=${result.attempts}/${this.options.smtpMaxAttempts}: ${result.info.response}`,
+      );
+    } catch (error) {
+      const attempts =
+        error instanceof EmailDeliveryError
+          ? error.attempts
+          : this.options.smtpMaxAttempts;
+      this.logger.error(
+        `Error sending email notification_id=${notificationId} attempts=${attempts}`,
+        error,
+      );
+    }
   }
 
   private buildSnapshotAttachment(
