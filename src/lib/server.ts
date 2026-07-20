@@ -433,6 +433,20 @@ export class ClientsController {
       smtpPort: parseInt(process.env.SMTP_PORT || "587", 10),
       smtpPassword: process.env.SMTP_PASSWORD || "",
       smtpUser: process.env.SMTP_USER || undefined,
+      smtpConnectionTimeoutMs: parseInt(
+        process.env.SMTP_CONNECTION_TIMEOUT_MS || "10000",
+        10,
+      ),
+      smtpGreetingTimeoutMs: parseInt(
+        process.env.SMTP_GREETING_TIMEOUT_MS || "10000",
+        10,
+      ),
+      smtpSocketTimeoutMs: parseInt(
+        process.env.SMTP_SOCKET_TIMEOUT_MS || "30000",
+        10,
+      ),
+      smtpMaxAttempts: parseInt(process.env.SMTP_MAX_ATTEMPTS || "3", 10),
+      smtpRetryDelayMs: parseInt(process.env.SMTP_RETRY_DELAY_MS || "5000", 10),
     };
     this.eventForwarder = new EventForwarder(this, logger, emailOptions);
     this.eventForwarder.start();
