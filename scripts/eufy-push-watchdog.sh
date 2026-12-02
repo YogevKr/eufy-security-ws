@@ -1,12 +1,15 @@
 #!/bin/bash
 # Restart the eufy bridge container when Eufy push delivery has stalled.
 #
-# Symptoms watched (container logs, recent window):
+# Symptom watched (container logs, recent window):
 #   - "Request has expired": pushthumb URLs already expired on arrival, i.e.
 #     push notifications are being delivered long after the event happened.
-#   - "Stale snapshot path": the device picture pointer froze, so events keep
-#     referencing an old snapshot (forward.ts logs this and tries a cloud
-#     refresh first; a restart is the stronger remedy).
+#
+# "Stale snapshot path" is not a symptom. The client library updates the
+# device picture pointer only at start and in its P2P fallback path, so the
+# pointer is stale on almost each event of a HomeBase camera. A restart does
+# not change that. The watchdog counted that line until 2026-12-02, and it
+# restarted the bridge about 8 times each day with no gain.
 #
 # The bridge keeps its email queue in memory. A restart drops each email that
 # waits there for its snapshot. So the watchdog restarts the bridge only when
@@ -38,7 +41,7 @@ if command -v flock >/dev/null 2>&1; then
 fi
 
 hits=$(docker logs --since "$LOOKBACK" "$CONTAINER" 2>&1 \
-  | grep -cE "Request has expired|Stale snapshot path")
+  | grep -c "Request has expired")
 
 if [ "$hits" -lt "$THRESHOLD" ]; then
   exit 0
