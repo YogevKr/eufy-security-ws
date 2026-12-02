@@ -49,9 +49,9 @@ new_case() {
   case_dir="$tmp_dir/case.$1"
   mkdir -p "$case_dir"
   printf '%s\n' \
-    "WARN Stale snapshot path for Person Detected on Parking" \
-    "WARN Stale snapshot path for Motion Detected on Parking" \
-    "WARN Request has expired" >"$case_dir/symptoms.log"
+    "<Error><Code>AccessDenied</Code><Message>Request has expired</Message>" \
+    "<Error><Code>AccessDenied</Code><Message>Request has expired</Message>" \
+    "<Error><Code>AccessDenied</Code><Message>Request has expired</Message>" >"$case_dir/symptoms.log"
   : >"$case_dir/queue.last.log"
 }
 
@@ -82,6 +82,16 @@ new_case no-symptoms
 printf 'INFO all good\n' >"$case_dir/symptoms.log"
 run_watchdog
 [ ! -f "$case_dir/restart.at-call" ] || fail "restart without stall symptoms"
+
+# 1b. A stale picture pointer is the normal condition, not a stall symptom.
+new_case stale-pointer-only
+printf '%s\n' \
+  "WARN Stale snapshot path for Person Detected on Front Door" \
+  "WARN Stale snapshot path for Motion Detected on Front Door" \
+  "WARN Stale snapshot path for Person Detected on Doorbell" \
+  "WARN Stale snapshot path for Motion Detected on Doorbell" >"$case_dir/symptoms.log"
+run_watchdog
+[ ! -f "$case_dir/restart.at-call" ] || fail "restart for stale picture pointers"
 
 # 2. Stall symptoms and an empty queue: restart immediately.
 new_case empty-queue
